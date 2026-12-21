@@ -1,3 +1,43 @@
+# MDM2-p53 De Novo Mini-Binder Design Pipeline
+
+본 저장소는 종양억제 단백질 **p53**과 **MDM2** 간의 단백질-단백질 상호작용(PPI)을 차단하기 위해 **RFdiffusion3**, **ProteinMPNN**, **AlphaFold3**, **PyMOL**을 연계하여 수행한 *in silico* 미니바인더(76 aa) 설계 및 검증 기록입니다.
+
+## Repository Structure
+- `README.md`: 파이프라인 요약, 서열(FASTA), 결과 비교표 및 참고문헌
+- `analyze_interface.pml`: PyMOL 구조 중첩(`1YCR`) 및 4.5 Å 계면·수소결합 시각화 스크립트
+- `process_mdm2_candidates.py`: `metrics.csv` + AF3 결과 정합성 점검, Stage 1 Go/No-Go 필터링 및 플롯 생성
+
+## 1. Pipeline Overview
+1. **Baseline Validation:** AlphaFold3 Server (`MDM2-p53`) → PyMOL (`1YCR` 중첩 및 계면 분석)
+2. **Backbone Generation:** Tamarind Bio **RFdiffusion3** (Hotspot: `54, 62, 72, 93, 99` on `1YCR` Chain A)
+3. **Sequence Design:** Tamarind Bio **ProteinMPNN** (`Chain B` 고정, `Chain A` 76 aa 설계)
+4. **Complex Re-validation:** AlphaFold3 Server (1·2·3차 반복 검증)
+5. **Data Processing & Screening:** Python (`process_mdm2_candidates.py`)로 길이 정합성 체크 및 Stage 1 기준 선별
+
+## 2. Target & Designed Sequences (FASTA)
+```fasta
+>MDM2_Target_UniProt_Q00987_26-109 (84 aa, Baseline Reference)
+TLVRPKPLLLKLLKSVGAQKDTYTMKEVLFYLGQYIMTKRLYDEKQQHIVYCSNDLLGDLFGVPSFSVKEHRKIYTMIYRNLVV
+
+>MDM2_Target_ChainB_seqB (85 aa, from ProteinMPNN jitup metrics.csv)
+ETLVRPKPLLLKLLKSVGAQKDTYTMKEVLFYLGQYIMTKRLYDEKQQHIVYCSNDLLGDLFGVPSFSVKEHRKIYTMIYRNLVV
+
+>Round1_lzte3_1_ChainA (76 aa, single sequence)
+AIAALDALLSTLMQHEDNCSLAAIDAISNQLAKIKIFSNFLNLIAASVPMTAQAATNVANDLAQFTGLTPTQVANL
+
+>Round2_jitup_1_idx1_ChainA (76 aa, nll_loss: 0.9137, overall_confidence: 0.4010)
+KTAEDVLKKGQEAYAEKKYEEAIEYVKKAIELDPNNYLAYFQLAKAYLKLGKKEEAEKYLEKAAELFKEIMESLLP
+
+>Round3_jitup_idx0_ChainA (76 aa, nll_loss: 0.8979597751894316, overall_confidence: 0.4074)
+MTAEDYLDKGNEAYAAKKYEEAIEYYKKAIALDPNNYLAYFNLARAYRKLGKDEEADKYLEKAAELFKEIAEALFP
+
+# PyMOL 계면 분석 실행
+pymol analyze_interface.pml
+
+# Python Stage 1 데이터 처리 및 필터링 실행
+pip install pandas numpy matplotlib
+python process_mdm2_candidates.py
+
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
@@ -17,7 +57,6 @@ CRITERIA = {
     "max_candidates": 20,          # Stage 2(SPR/BLI) 이월 최대 후보 수
 }
 
-# 입력 파일 경로 (실제 파일이 있으면 경로를 수정하세요)
 METRICS_CSV = "metrics.csv"
 AF3_SUMMARY_CSV = "af3_results.csv"  # 컬럼: sequence_index, ipTM, pTM, binder_pLDDT, interface_PAE, af3_total_len
 OUT_DIR = Path("outputs_mdm2")
@@ -73,7 +112,6 @@ def check_data_hygiene(df: pd.DataFrame) -> pd.DataFrame:
     df["len_B_target"] = df["sequence_B"].astype(str).str.strip().str.len()
     df["expected_total_len"] = df["len_A_binder"] + df["len_B_target"]
 
-    # 길이 검증 플래그
     df["len_check"] = np.where(
         (df["len_A_binder"] == BINDER_LEN) &
         (df["len_B_target"].isin([TARGET_LEN_UNIPROT, TARGET_LEN_DESIGN])),
@@ -81,7 +119,6 @@ def check_data_hygiene(df: pd.DataFrame) -> pd.DataFrame:
         "CHECK_LEN"
     )
 
-    # AF3 출력 전체 길이와 입력 서열 길이 합계 대조
     if "af3_total_len" in df.columns:
         df["af3_match"] = np.where(
             df["expected_total_len"] == df["af3_total_len"],
@@ -109,7 +146,6 @@ def evaluate_candidates(df: pd.DataFrame) -> pd.DataFrame:
         "NO-GO (Hold/Redesign)"
     )
 
-    # 정렬 기준: Pass 우선 -> ipTM 내림차순 -> nll_loss 오름차순
     df = df.sort_values(
         by=["stage1_status", "ipTM", "nll_loss"],
         ascending=[True, False, True]
@@ -127,16 +163,13 @@ def main():
     checked = check_data_hygiene(merged)
     final_df = evaluate_candidates(checked)
 
-    # 전체 결과 저장
     all_out = OUT_DIR / "mdm2_all_candidates_evaluated.csv"
     final_df.to_csv(all_out, index=False, encoding="utf-8-sig")
 
-    # Go/No-Go 통과 후보만 최대 20개 추출
     passed = final_df[final_df["stage1_status"] == "GO (Pass)"].head(CRITERIA["max_candidates"])
     pass_out = OUT_DIR / "mdm2_stage2_selected_top20.csv"
     passed.to_csv(pass_out, index=False, encoding="utf-8-sig")
 
-    # 콘솔 요약 출력
     print("\n=== MDM2 Mini-Binder Stage 1 Evaluation Summary ===")
     cols = ["rank", "sequence_index", "len_A_binder", "len_B_target", "af3_match",
             "nll_loss", "overall_confidence", "ipTM", "pTM", "binder_pLDDT", "interface_PAE", "stage1_status"]
@@ -144,13 +177,12 @@ def main():
 
     print(f"\n[RESULT] 총 후보: {len(final_df)}개 | 기준 충족(GO): {len(passed)}개")
     if len(passed) == 0:
-        print("[ACTION] 기준 충족 후보가 0개입니다. 제안서 원칙에 따라 Stage 2 실험을 보류하고 RFdiffusion3/ProteinMPNN 재설계를 권장합니다.")
+        print("[ACTION] 기준 충족 후보가 0개입니다. 제안서 원칙에 따라 Stage 2 실험을 보류하고 재설계를 권장합니다.")
     elif len(passed) < 10:
         print(f"[ACTION] 기준 충족 후보가 10개 미만({len(passed)}개)이므로 충족 후보만 Stage 2로 이월합니다.")
     else:
         print(f"[ACTION] 상위 {len(passed)}개 후보를 Stage 2(SPR/BLI, FP/TR-FRET) 검증으로 이월합니다.")
 
-    # 간단한 시각화 (nll_loss vs ipTM)
     plt.figure(figsize=(6.5, 4.5))
     colors = ["#2b8a3e" if s == "GO (Pass)" else "#c92a2a" for s in final_df["stage1_status"]]
     plt.scatter(final_df["nll_loss"], final_df["ipTM"], c=colors, s=80, alpha=0.85, edgecolors="k")
@@ -170,3 +202,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
